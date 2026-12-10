@@ -190,10 +190,13 @@ def _freshness_health(
     ]
     latest_complete_present = [value for value in latest_complete_candidates if value is not None]
     latest_complete = min(latest_complete_present) if latest_complete_present else None
+    if freshness.get("coverage_signals"):
+        prior = _parse_date(freshness.get("complete_before_gap"))
+        latest_complete = min(latest_complete, prior) if latest_complete and prior else None
     lag_days = {key: _lag_days(expected, value) for key, value in dates.items()}
     latest_complete_lag = _lag_days(expected, latest_complete)
 
-    signals: list[str] = []
+    signals: list[str] = list(freshness.get("coverage_signals") or [])
     if dates["canon"] and dates["levels"] and dates["canon"] > dates["levels"]:
         signals.append("levels_behind_prices")
     if dates["levels"] and dates["stats"] and dates["levels"] > dates["stats"]:
@@ -217,10 +220,12 @@ def _freshness_health(
         terminal_status in {"failed", "blocked"}
         and (root_cause == "determine_target_dates" or status_reason == "determine_target_dates")
     )
-    if target_date_failed:
+    if freshness.get("calendar_unverified") and not deduped_signals:
+        verdict, reason = "unknown", "calendar_requires_verification"
+    elif target_date_failed:
         verdict = "failed"
         reason = "target_date_determination_failed"
-    elif status_reason == "provider_not_ready":
+    elif status_reason == "provider_not_ready" and not freshness.get("coverage_signals"):
         verdict = "provider_not_ready"
         reason = "latest_expected_date_not_provider_ready"
     elif deduped_signals:
@@ -386,6 +391,13 @@ def build_pipeline_run_summary(
         "portfolio_position_max_date": context.get("portfolio_position_max_after")
         or context.get("max_portfolio_position_before"),
     }
+    gaps = [key for key in ("price_gap", "calc_gap", "portfolio_gap") if context.get(key)]
+    freshness["coverage_signals"] = gaps
+    freshness["calendar_unverified"] = bool(context.get("calendar_unverified"))
+    if gaps:
+        gap = min(_parse_date(context[key]) for key in gaps)
+        prior = [_parse_date(day) for day in context.get("trading_days", []) if _parse_date(day) < gap]
+        freshness["complete_before_gap"] = max(prior).isoformat() if prior else None
     expected_target_date = (
         context.get("expected_target_date")
         or context.get("ready_end_date")
@@ -411,6 +423,11 @@ def build_pipeline_run_summary(
         }
     )
     alignment = _alignment_summary(freshness)
+    if freshness.get("coverage_signals"):
+        alignment.update(verdict="out_of_sync", reason=freshness["coverage_signals"][0])
+    provider_ready = context.get("provider_ready")
+    if provider_ready is None and "provider_usage_checked" not in context:
+        provider_ready = bool(context.get("ready_end_date"))
     ended_at = context.get("ended_at")
     duration_sec = _duration_seconds(started_at, ended_at)
     stage_outcomes = _stage_outcomes(stage_results)
@@ -461,6 +478,11 @@ def build_pipeline_run_summary(
             "ready_end_date": context.get("ready_end_date"),
             "expected_target_date": freshness_health.get("expected_target_date"),
             "expected_target_source": context.get("expected_target_source"),
+            "access_required": context.get("provider_access_required"),
+            "usage_checked": context.get("provider_usage_checked"),
+            "usage_failure": context.get("provider_usage_error"),
+            "replacement_pending_at_start": context.get("replacement_pending"),
+            "replacement_pending_after": context.get("replacement_pending_after"),
             "provider_usage_current": context.get("provider_usage_current"),
             "provider_usage_limit": context.get("provider_usage_limit"),
             "provider_usage_remaining": context.get("provider_usage_remaining"),
@@ -478,11 +500,7 @@ def build_pipeline_run_summary(
             "max_provider_calls": context.get("max_provider_calls"),
         },
         "operational_state": {
-            "provider_ready": (
-                bool(context.get("provider_ready"))
-                if context.get("provider_ready") is not None
-                else bool(context.get("ready_end_date"))
-            ),
+            "provider_ready": provider_ready,
             "ingest_ran": stage_statuses.get("ingest_prices") not in {None, "SKIP"},
             "completeness_status": stage_statuses.get("completeness_check"),
             "imputation_used": bool(counts.get("total_imputed") or counts.get("canon_imputed")),
@@ -652,6 +670,8 @@ def build_pipeline_daily_summary(
         "portfolio_position_max_date": health.get("portfolio_position_max_date")
         or (summary.get("freshness") or {}).get("portfolio_position_max_date"),
     }
+    for key in ("coverage_signals", "complete_before_gap", "calendar_unverified"):
+        freshness[key] = (summary.get("freshness") or {}).get(key)
     expected_target_date = (
         (summary.get("freshness") or {}).get("expected_target_date")
         or (summary.get("provider_readiness") or {}).get("expected_target_date")
@@ -673,6 +693,8 @@ def build_pipeline_daily_summary(
         }
     )
     alignment = _alignment_summary(freshness)
+    if freshness.get("coverage_signals"):
+        alignment.update(verdict="out_of_sync", reason=freshness["coverage_signals"][0])
     levels_date = freshness.get("levels_max_date")
     portfolio_positions_date = freshness.get("portfolio_position_max_date")
     portfolio_analytics_date = freshness.get("portfolio_analytics_max_date")

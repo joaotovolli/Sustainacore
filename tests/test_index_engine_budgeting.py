@@ -16,7 +16,7 @@ def test_run_daily_stops_on_daily_cap(monkeypatch, capsys):
 
     class FakeProvider:
         def fetch_api_usage(self):
-            return {"current_usage": 1, "plan_limit": 8}
+            return {"daily_used": 1, "daily_limit": 800, "minute_used": 1, "minute_limit": 8}
 
     class FakeIngest:
         def __init__(self):
@@ -28,11 +28,12 @@ def test_run_daily_stops_on_daily_cap(monkeypatch, capsys):
 
     fake_ingest = FakeIngest()
 
+    monkeypatch.setenv("SC_IDX_MAX_PROVIDER_CALLS_PER_RUN", "800")  # Isolate the smaller local daily budget.
     monkeypatch.setenv("SC_IDX_MARKET_DATA_DAILY_LIMIT", "800")
     monkeypatch.setenv("SC_IDX_MARKET_DATA_DAILY_BUFFER", "25")
     monkeypatch.setattr(run_daily, "_load_provider_module", lambda: FakeProvider())
     monkeypatch.setattr(run_daily, "_load_ingest_module", lambda: fake_ingest)
-    monkeypatch.setattr(run_daily, "_load_trading_days_module", lambda: type("X", (), {"update_trading_days": staticmethod(lambda auto_extend=True: (0, 0, None, None, None))})())
+    monkeypatch.setattr(run_daily, "_load_trading_days_module", lambda: type("X", (), {"update_trading_days_with_retry": staticmethod(lambda **kwargs: (True, None))})())
     monkeypatch.setattr(
         run_daily,
         "_resolve_end_date",
@@ -58,7 +59,7 @@ def test_run_daily_runs_when_budget_available(monkeypatch):
 
     class FakeProvider:
         def fetch_api_usage(self):
-            return {"current_usage": 1, "plan_limit": 8}
+            return {"daily_used": 1, "daily_limit": 800, "minute_used": 1, "minute_limit": 8}
 
     class FakeIngest:
         def __init__(self):
@@ -70,11 +71,12 @@ def test_run_daily_runs_when_budget_available(monkeypatch):
 
     fake_ingest = FakeIngest()
 
+    monkeypatch.setenv("SC_IDX_MAX_PROVIDER_CALLS_PER_RUN", "800")  # Isolate the smaller local daily budget.
     monkeypatch.setenv("SC_IDX_MARKET_DATA_DAILY_LIMIT", "800")
     monkeypatch.setenv("SC_IDX_MARKET_DATA_DAILY_BUFFER", "25")
     monkeypatch.setattr(run_daily, "_load_provider_module", lambda: FakeProvider())
     monkeypatch.setattr(run_daily, "_load_ingest_module", lambda: fake_ingest)
-    monkeypatch.setattr(run_daily, "_load_trading_days_module", lambda: type("X", (), {"update_trading_days": staticmethod(lambda auto_extend=True: (0, 0, None, None, None))})())
+    monkeypatch.setattr(run_daily, "_load_trading_days_module", lambda: type("X", (), {"update_trading_days_with_retry": staticmethod(lambda **kwargs: (True, None))})())
     monkeypatch.setattr(
         run_daily,
         "_resolve_end_date",

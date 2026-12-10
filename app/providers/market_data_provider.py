@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import random
-import re
 import time
 import http.client  # preload stdlib http to avoid local http shadowing
 import urllib.error
@@ -33,21 +32,6 @@ _CALLS_PER_WINDOW_ENV = "SC_IDX_MARKET_DATA_CALLS_PER_WINDOW"
 _WINDOW_SECONDS_ENV = "SC_IDX_MARKET_DATA_WINDOW_SECONDS"
 _DEBUG_HTTP_ENV = "SC_IDX_MARKET_DATA_DEBUG_HTTP"
 _REDACT_QUERY_KEYS = {"apikey", "api_key", "key", "token", "access_token"}
-_SAFE_RESPONSE_HEADERS = {
-    "retry-after",
-    "x-ratelimit-limit",
-    "x-ratelimit-remaining",
-    "x-ratelimit-reset",
-    "server",
-    "date",
-    "content-type",
-}
-_REDACT_PATTERNS = (
-    re.compile(r"(?i)(apikey\s*[:=]\s*)([^\s\"&]+)"),
-    re.compile(r"(?i)(api_key\s*[:=]\s*)([^\s\"&]+)"),
-    re.compile(r"(?i)(access_token\s*[:=]\s*)([^\s\"&]+)"),
-    re.compile(r"(?i)(token\s*[:=]\s*)([^\s\"&]+)"),
-)
 
 
 class MarketDataProviderError(RuntimeError):
@@ -81,9 +65,11 @@ def _coerce_int(value: Any) -> Optional[int]:
 
 def _first_int(payload: Dict[str, Any], *keys: str) -> Optional[int]:
     for key in keys:
-        value = _coerce_int(payload.get(key))
-        if value is not None:
-            return value
+        raw = payload.get(key)
+        if raw is not None:
+            if isinstance(raw, bool) or not str(raw).isascii() or not str(raw).isdecimal():
+                raise MarketDataProviderError("market_data_invalid_usage")
+            return int(raw)
     return None
 
 
@@ -190,51 +176,23 @@ def _redact_url(url: str) -> str:
         return "<redacted-url>"
 
 
-def _safe_headers(headers: Any) -> dict[str, str]:
-    safe: dict[str, str] = {}
-    try:
-        for key, value in headers.items():
-            if key and key.lower() in _SAFE_RESPONSE_HEADERS:
-                safe[key.lower()] = str(value)
-    except Exception:
-        return safe
-    return safe
-
-
-def _safe_body_snippet(body: bytes, *, limit: int = 200) -> str:
-    try:
-        text = body.decode("utf-8", errors="replace")
-    except Exception:
-        return ""
-    snippet = text[:limit]
-    for pattern in _REDACT_PATTERNS:
-        snippet = pattern.sub(r"\1REDACTED", snippet)
-    return snippet
-
-
 def _should_debug_http() -> bool:
     return os.getenv(_DEBUG_HTTP_ENV, "").strip().lower() in {"1", "true", "yes"}
 
 
-def _log_http_error(
-    request: urllib.request.Request, exc: urllib.error.HTTPError, body: bytes | None
-) -> None:
-    if not _should_debug_http():
-        return
-    try:
-        url = _redact_url(request.full_url)
-        headers = _safe_headers(exc.headers)
-        snippet = _safe_body_snippet(body or b"")
-        _LOGGER.warning(
-            "market_data_http_debug: status=%s reason=%s url=%s headers=%s body=%s",
-            exc.code,
-            getattr(exc, "reason", ""),
-            url,
-            headers,
-            snippet,
-        )
-    except Exception:
-        _LOGGER.warning("market_data_http_debug: status=%s reason=%s", exc.code, exc.reason)
+def _log_http_error(exc: urllib.error.HTTPError) -> None:
+    if _should_debug_http():
+        _LOGGER.warning("market_data_http_debug: status=%s", exc.code)
+
+
+def _payload_error(payload: dict) -> str:
+    code = str(payload.get("code"))
+    if code in {"400", "401", "403", "404", "429", "500", "502", "503", "504"}:
+        return f"market_data_http_error:{code}"
+    message = str(payload.get("message") or "").lower()
+    if any(word in message for word in ("api key", "apikey", "unauthorized", "authentication")):
+        return "market_data_authentication_error"
+    return "market_data_response_error"
 
 
 def _parse_rows(payload: dict, ticker: str | None) -> list[dict]:
@@ -301,8 +259,10 @@ def _should_retry_rate_limit(payload: dict) -> bool:
         return False
     if payload.get("status") != "error":
         return False
-    message = (payload.get("message") or "").lower()
-    return "credit" in message or "limit" in message
+    if str(payload.get("code")) in {"401", "403"}:
+        return False
+    message = str(payload.get("message") or "").lower()
+    return str(payload.get("code")) == "429" or "credit" in message or "limit" in message
 
 
 def _throttled_json_request(
@@ -321,19 +281,21 @@ def _throttled_json_request(
                 with _urlopen(request, timeout=timeout) as resp:  # nosec: B310
                     body = resp.read()
             except urllib.error.HTTPError as exc:  # pragma: no cover - network specific
-                body = exc.read()
-                _log_http_error(request, exc, body)
+                _log_http_error(exc)
+                exc.close()
                 if exc.code == 429:
                     raise error_cls("market_data_http_error:429") from exc
                 if attempt < max_retries and exc.code in (429, 500, 502, 503, 504):
                     _sleep_backoff(attempt)
                     continue
                 raise error_cls(f"market_data_http_error:{exc.code}") from exc
-            except urllib.error.URLError as exc:  # pragma: no cover - network specific
+            except (urllib.error.URLError, TimeoutError) as exc:  # pragma: no cover - network specific
                 if attempt < max_retries:
                     _sleep_backoff(attempt)
                     continue
-                raise error_cls(f"market_data_url_error:{exc.reason}") from exc
+                reason = getattr(exc, "reason", exc)
+                category = "timeout" if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() else "network"
+                raise error_cls(f"market_data_url_error:{category}") from None
 
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -364,8 +326,7 @@ def _fetch_ticker(
     payload = _throttled_json_request(request, max_retries=max_retries, error_cls=RuntimeError)
 
     if isinstance(payload, dict) and payload.get("status") == "error":
-        message = payload.get("message") or "market_data_error"
-        raise RuntimeError(message)
+        raise RuntimeError(_payload_error(payload))
 
     return _parse_rows(payload, ticker)
 
@@ -415,6 +376,8 @@ def _get_api_key(explicit: Optional[str] = None) -> str:
 def _request_json(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
     url = _build_api_url(path, params)
     req = urllib.request.Request(url, headers={"User-Agent": "sustainacore-index-engine"})
+    if path == "api_usage":
+        return _throttled_json_request(req, timeout=5, max_retries=2, error_cls=MarketDataProviderError)
     return _throttled_json_request(req, error_cls=MarketDataProviderError)
 
 
@@ -424,9 +387,10 @@ def fetch_api_usage(api_key: Optional[str] = None) -> Dict[str, Any]:
     key = _get_api_key(api_key)
     payload = _request_json("api_usage", {"apikey": key})
 
-    if isinstance(payload, dict) and payload.get("status") == "error":
-        message = payload.get("message") or "unknown error"
-        raise MarketDataProviderError(f"Market data api_usage error: {message}")
+    if not isinstance(payload, dict):
+        raise MarketDataProviderError("market_data_invalid_json")
+    if payload.get("status") == "error":
+        raise MarketDataProviderError(_payload_error(payload))
 
     daily_current_usage = _first_int(
         payload,
@@ -519,7 +483,7 @@ def fetch_time_series(
         message = payload.get("message") or "unknown error"
         if "no data is available" in message.lower():
             return []
-        raise MarketDataProviderError(f"Market data time_series error for {ticker}: {message}")
+        raise MarketDataProviderError(_payload_error(payload))
 
     values = payload.get("values") or payload.get("data") or []
     if not isinstance(values, list):
@@ -551,9 +515,7 @@ def fetch_latest_bar(
     if payload.get("status") == "error":
         if "no data is available" in message:
             return []
-        raise MarketDataProviderError(
-            f"Market data time_series error for {ticker}: {payload.get('message')}"
-        )
+        raise MarketDataProviderError(_payload_error(payload))
 
     values = payload.get("values") or payload.get("data") or []
     if not isinstance(values, list):
@@ -587,9 +549,7 @@ def fetch_daily_window_desc(
     if payload.get("status") == "error":
         if "no data is available" in message:
             return []
-        raise MarketDataProviderError(
-            f"Market data time_series error for {ticker}: {payload.get('message')}"
-        )
+        raise MarketDataProviderError(_payload_error(payload))
 
     values = payload.get("values") or payload.get("data") or []
     if not isinstance(values, list):
@@ -635,9 +595,7 @@ def fetch_latest_eod_date(ticker: str, *, api_key: Optional[str] = None) -> _dt.
     if payload.get("status") == "error":
         if "no data is available" in message:
             raise MarketDataProviderError(f"Market data time_series empty for {ticker}")
-        raise MarketDataProviderError(
-            f"Market data time_series error for {ticker}: {payload.get('message')}"
-        )
+        raise MarketDataProviderError(_payload_error(payload))
 
     values = payload.get("values") or payload.get("data") or []
     if not isinstance(values, list) or not values:
@@ -669,9 +627,7 @@ def has_eod_for_date(ticker: str, date: _dt.date, *, api_key: Optional[str] = No
     if payload.get("status") == "error":
         if "no data is available" in message:
             return False
-        raise MarketDataProviderError(
-            f"Market data time_series error for {ticker}: {payload.get('message')}"
-        )
+        raise MarketDataProviderError(_payload_error(payload))
 
     values: Iterable[Dict[str, Any]] = payload.get("values") or payload.get("data") or []
     for entry in values:
