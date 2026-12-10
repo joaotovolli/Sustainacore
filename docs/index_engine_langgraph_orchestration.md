@@ -221,3 +221,11 @@ Expected signals:
 - `SC_IDX_JOB_RUNS` latest `sc_idx_pipeline` row shows `OK`, `DEGRADED`, `SKIP`, `ERROR`, or `BLOCKED`
 - the latest report exposes `expected_target_date`, `latest_complete_date`, stale signals, and
   deployed `repo_root` / `repo_head`
+
+### Provider dependency and local recovery
+
+At the next-UTC-day EOD cutoff, the scheduler checks whether the Oracle session calendar covers the eligible date. A trailing unconfirmed weekday requires calendar verification. For a covered window, the scheduler compares actual price and output keys against each session's basket, all configured portfolio models and the latest required optimizer snapshot. It also checks the imputed-price replacement window.
+
+A fresh, complete window with no replacement work produces `clean_skip`. The report records `provider_readiness.access_required=false`, `usage_checked=false` and zero provider calls. Missing downstream keys with complete prices use strict database-only calculation and portfolio refresh. Gap filling preserves existing index rows and checks previously published levels before inserting missing keys.
+
+A provider-dependent run requires verified daily credits above the safety buffer. A timeout, authentication failure or invalid daily usage payload leaves the provider call budget at zero. Inspect `provider_readiness.usage_failure` and the reported remediation. A confirmed rate limit and exhausted daily credits have separate remediation. Pending replacement work stays visible when deferred. A mandatory provider block remains visible after any independent database catch-up.

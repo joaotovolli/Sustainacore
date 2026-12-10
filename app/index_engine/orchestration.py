@@ -22,6 +22,7 @@ for path in (REPO_ROOT, APP_ROOT):
 
 from db_helper import get_connection
 from index_engine import db as engine_db
+from index_engine import local_work
 from index_engine import db_index_calc
 from index_engine import db_portfolio_analytics
 from index_engine.alert_state import evaluate_alert_gate, mark_alert_sent
@@ -70,7 +71,7 @@ TERMINAL_SHORT_STATUS = {
     "blocked": "BLOCKED",
 }
 SHORT_TO_TERMINAL_STATUS = {value: key for key, value in TERMINAL_SHORT_STATUS.items()}
-PROVIDER_DAILY_QUOTA_REMEDIATION = "Wait for provider quota reset or increase provider quota, then rerun once."
+PROVIDER_DAILY_QUOTA_REMEDIATION = "Wait for the verified daily credit allowance to reset, then rerun."
 PROVIDER_MINUTE_RATE_REMEDIATION = (
     "Wait for the provider minute-rate window to clear or reduce provider call pacing, then rerun once."
 )
@@ -470,6 +471,24 @@ def _provider_rate_limit_error(exc: Exception) -> bool:
     )
 
 
+def _provider_issue(exc: Exception) -> str:
+    """Only stable categories cross the provider/report boundary."""
+    text = str(exc).lower()
+    if any(word in text for word in ("401", "403", "not configured", "api key", "apikey", "unauthorized")):
+        return "provider_authentication"
+    if _provider_rate_limit_error(exc):
+        return "provider_rate_limited"
+    if isinstance(exc, TimeoutError) or "timed out" in text or "timeout" in text:
+        return "provider_timeout"
+    if isinstance(exc, (ValueError, TypeError, AttributeError)) or "market_data_invalid" in text:
+        return "provider_invalid_response"
+    if "url_error" in text or isinstance(exc, ConnectionError):
+        return "provider_network_failure"
+    if any(f"http_error:{code}" in text for code in (500, 502, 503, 504)):
+        return "provider_service_unavailable"
+    return "provider_usage_unavailable"
+
+
 def _provider_no_data_error(exc: Exception) -> bool:
     text = str(exc).lower()
     return "no data" in text or "not ready" in text or "404" in text or "market_data_http_error:400" in text
@@ -537,11 +556,18 @@ def _provider_budget_block_result(
         counts["required_provider_calls"] = required_provider_calls
     result_context = dict(context or {})
     result_context.update(counts)
-    remediation = (
-        PROVIDER_MINUTE_RATE_REMEDIATION
-        if reason == "provider_rate_limited"
-        else PROVIDER_DAILY_QUOTA_REMEDIATION
-    )
+    issue = result_context.get("provider_usage_error") or reason
+    remediation = {
+        "provider_rate_limited": PROVIDER_MINUTE_RATE_REMEDIATION,
+        "quota_exhausted": PROVIDER_DAILY_QUOTA_REMEDIATION,
+        "quota_safety_buffer": "Wait until verified daily credits exceed the reserved buffer.",
+        "run_budget_insufficient": "Retry when the configured safe call budget can cover the required work.",
+        "provider_timeout": "Retry the usage check after provider connectivity recovers.",
+        "provider_network_failure": "Check network connectivity to the usage endpoint and retry.",
+        "provider_service_unavailable": "Retry after the provider usage service recovers.",
+        "provider_authentication": "Verify the configured provider credentials and usage endpoint permissions.",
+        "provider_invalid_response": "Inspect the usage response format and required daily credit fields.",
+    }.get(issue, "Verify connectivity and availability of the provider usage endpoint, then retry.")
     return {
         "status": "BLOCKED",
         "detail": reason,
@@ -786,11 +812,72 @@ class SCIdxPipelineRuntime:
         return {"status": "OK", "detail": f"lock_path={self.lock_path}"}
 
     def determine_target_dates(self, state: PipelineGraphState) -> dict[str, Any]:
+        today = _utc_now().date()
+        days = local_work.calendar_window(today)
+        plan = local_work.assess(days, _env_int("SC_IDX_IMPUTED_REPLACEMENT_DAYS", 30)) if days else {}
+        optional = bool(plan.get("replacement_pending"))
+        db_only = bool(plan) and not plan["price_gap"]
+        maintenance_enabled = not state.get("skip_ingest") and _env_int("SC_IDX_IMPUTED_REPLACEMENT_LIMIT", 10) > 0
+        if db_only and (not optional or not maintenance_enabled):
+            if optional:
+                return self._local_result(plan, deferred="replacement_deferred")
+            return self._local_result(plan)
+
+        result = self._provider_target_dates(state, today, plan)
+        blocked = result["status"] == "BLOCKED"
+        if blocked and db_only:
+            result = self._local_result(plan, deferred=result["error_token"], budget=result)
+        elif blocked:
+            # Recover independently priced sessions before a mandatory provider
+            # gate. Keep the original block as the final outcome of this run.
+            if not plan:
+                cached_days = engine_db.fetch_trading_days(BASE_DATE, today - _dt.timedelta(days=1))
+                if cached_days:
+                    plan = local_work.assess(cached_days, _env_int("SC_IDX_IMPUTED_REPLACEMENT_DAYS", 30))
+            gap = plan.get("price_gap")
+            prefix = [day for day in plan.get("trading_days", []) if not gap or day < gap]
+            if prefix:
+                independent = {}
+                for key in ("calc_gap", "portfolio_gap"):
+                    day = plan.get(key)
+                    independent[key] = day if day and day <= prefix[-1] else None
+                if any(independent.values()):
+                    deferred = {"error_token": result["error_token"], "remediation": result["remediation"]}
+                    local = {**plan, **independent, "trading_days": prefix, "recovery_end": prefix[-1],
+                             "deferred_provider_block": deferred}
+                    result = self._local_result(local, deferred=deferred["error_token"], budget=result)
+        context = {**plan, **result.get("context", {}), "provider_access_required": True,
+                   "provider_usage_checked": True}
+        if days:
+            context["expected_target_date"] = days[-1]
+        if blocked and not days:
+            context["calendar_unverified"] = True
+        end = context.get("recovery_end") or context.get("ready_end_date")
+        if end and "trading_days" in context:
+            context["trading_days"] = [day for day in context["trading_days"] if day <= end]
+        result["context"] = context
+        return result
+
+    @staticmethod
+    def _local_result(plan, *, deferred=None, budget=None):
+        context = {**(budget or {}).get("context", {}), **plan, "provider_access_required": False,
+                   "provider_usage_checked": False, "ingest_required": False,
+                   "max_provider_calls": 0, "provider_calls_remaining": 0}
+        counts = {"provider_calls_used": 0}
+        if deferred:
+            detail = "partial_database_recovery" if plan.get("deferred_provider_block") else "replacement_deferred"
+            return {"status": "DEGRADED", "detail": detail, "warnings": [deferred],
+                    "remediation": (budget or {}).get("remediation"), "context": context, "counts": counts}
+        if plan["calc_gap"] or plan["portfolio_gap"] or plan["replacement_pending"]:
+            return {"status": "OK", "detail": "local_recovery", "context": context, "counts": counts}
+        return {"status": "SKIP", "detail": "up_to_date", "terminal_status": "clean_skip",
+                "error_token": "up_to_date", "context": context, "counts": counts}
+
+    def _provider_target_dates(self, state, today_utc, plan):
         run_daily = self._load_run_daily_module()
         provider = run_daily._load_provider_module()
         trading_days_module = run_daily._load_trading_days_module()
 
-        today_utc = _utc_now().date()
         probe_symbol = os.getenv(run_daily.PROBE_SYMBOL_ENV, "AAPL")
         usage_current = None
         usage_limit = None
@@ -802,7 +889,8 @@ class SCIdxPipelineRuntime:
         try:
             usage = provider.fetch_api_usage()
         except Exception as exc:
-            reason = "provider_rate_limited" if _provider_rate_limit_error(exc) else "provider_usage_unavailable"
+            issue = _provider_issue(exc)
+            reason = "provider_rate_limited" if issue == "provider_rate_limited" else "provider_usage_unavailable"
             return _provider_budget_block_result(
                 reason=reason,
                 safety_buffer=_env_int(
@@ -816,8 +904,9 @@ class SCIdxPipelineRuntime:
                     _env_int(run_daily.BUFFER_ENV, run_daily.DEFAULT_BUFFER),
                 ),
                 remaining_daily=0,
-                context={"provider_usage_error": str(exc)},
+                context={"provider_usage_error": issue},
             )
+        usage = usage if isinstance(usage, dict) else {}
         usage_fields = (
             run_daily.normalize_provider_usage(usage, configured_daily_limit=_env_int(run_daily.DAILY_LIMIT_ENV, run_daily.DEFAULT_DAILY_LIMIT))
             if hasattr(run_daily, "normalize_provider_usage")
@@ -881,9 +970,14 @@ class SCIdxPipelineRuntime:
                 else:
                     max_provider_calls = max(0, min(safe_remaining, per_run_limit, max_provider_calls))
                     budget_stop_reason = None
+        if (usage_current is not None and usage_current < 0) or (usage_limit is not None and usage_limit < 0):
+            budget_stop_reason, max_provider_calls = "provider_usage_unavailable", 0
+        if not budget_stop_reason and max_provider_calls <= 0:
+            budget_stop_reason = "run_budget_insufficient"
         if budget_stop_reason:
             return _provider_budget_block_result(
                 reason=budget_stop_reason,
+                context={"provider_usage_error": "provider_invalid_response"} if budget_stop_reason == "provider_usage_unavailable" else {},
                 daily_used=usage_current,
                 daily_limit=usage_limit,
                 daily_remaining=provider_usage_remaining,
@@ -897,42 +991,57 @@ class SCIdxPipelineRuntime:
                 remaining_daily=remaining_daily,
             )
 
-        refresh_attempts = max(1, _env_int(run_daily.TRADING_DAYS_RETRY_ENV, 3))
-        refresh_backoff = max(0.0, _env_float(run_daily.TRADING_DAYS_RETRY_BASE_ENV, 1.0))
-        try:
-            updated, update_error = trading_days_module.update_trading_days_with_retry(
-                auto_extend=True,
-                max_attempts=refresh_attempts,
-                backoff_base_sec=refresh_backoff,
-                allow_cached_on_403=True,
-                allow_cached_on_timeout=True,
-            )
-        except Exception as exc:
-            updated = False
-            update_error = str(exc)
-        if not updated and update_error:
-            warnings.append(f"trading_days_cached:{update_error}")
+        if plan and not plan["price_gap"]:
+            result = self._local_result(plan)
+            result["context"].update(provider_calls_remaining=max_provider_calls, max_provider_calls=max_provider_calls,
+                                     provider_minute_limit=minute_limit, provider_usage_current=usage_current,
+                                     provider_usage_limit=usage_limit, provider_usage_remaining=provider_usage_remaining)
+            return result
 
-        try:
-            provider_latest, trading_days, candidate_end = run_daily._resolve_end_date(provider, probe_symbol, today_utc)
-        except Exception as exc:
-            if _provider_rate_limit_error(exc):
-                return _provider_budget_block_result(
-                    reason="provider_rate_limited",
-                    daily_used=usage_current,
-                    daily_limit=usage_limit,
-                    daily_remaining=provider_usage_remaining,
-                    minute_used=minute_used,
-                    minute_limit=minute_limit,
-                    minute_remaining=minute_remaining,
-                    safety_buffer=safety_buffer,
-                    max_provider_calls=0,
-                    configured_daily_limit=daily_limit,
-                    daily_buffer=daily_buffer,
-                    remaining_daily=remaining_daily,
-                    context={"provider_resolution_error": str(exc)},
+        if plan:
+            trading_days = plan["trading_days"]
+            candidate_end = plan["expected_target_date"]
+            provider_latest = candidate_end
+            updated = True
+        else:
+            refresh_attempts = max(1, _env_int(run_daily.TRADING_DAYS_RETRY_ENV, 3))
+            refresh_backoff = max(0.0, _env_float(run_daily.TRADING_DAYS_RETRY_BASE_ENV, 1.0))
+            try:
+                updated, update_error = trading_days_module.update_trading_days_with_retry(
+                    auto_extend=True,
+                    max_attempts=refresh_attempts,
+                    backoff_base_sec=refresh_backoff,
+                    allow_cached_on_403=True,
+                    allow_cached_on_timeout=True,
                 )
-            raise
+            except Exception as exc:
+                updated = False
+                update_error = str(exc)
+            if not updated and update_error:
+                category = next((f"market_data_http_error:{code}" for code in (400, 401, 403, 429, 500, 502, 503, 504)
+                                 if f"market_data_http_error:{code}" in update_error), _provider_issue(RuntimeError(update_error)))
+                warnings.append(f"trading_days_cached:{category}")
+
+            try:
+                provider_latest, trading_days, candidate_end = run_daily._resolve_end_date(provider, probe_symbol, today_utc)
+            except Exception as exc:
+                if _provider_rate_limit_error(exc):
+                    return _provider_budget_block_result(
+                        reason="provider_rate_limited",
+                        daily_used=usage_current,
+                        daily_limit=usage_limit,
+                        daily_remaining=provider_usage_remaining,
+                        minute_used=minute_used,
+                        minute_limit=minute_limit,
+                        minute_remaining=minute_remaining,
+                        safety_buffer=safety_buffer,
+                        max_provider_calls=0,
+                        configured_daily_limit=daily_limit,
+                        daily_buffer=daily_buffer,
+                        remaining_daily=remaining_daily,
+                        context={"provider_resolution_error": _provider_issue(exc)},
+                    )
+                raise RuntimeError(_provider_issue(exc)) from None
         if not trading_days:
             return {
                 "status": "BLOCKED",
@@ -981,10 +1090,10 @@ class SCIdxPipelineRuntime:
                             "candidate_end_date": candidate_end,
                             "expected_target_date": expected_target_date,
                             "expected_target_source": expected_target_source,
-                            "provider_resolution_error": str(exc),
+                            "provider_resolution_error": _provider_issue(exc),
                         },
                     )
-                raise
+                raise RuntimeError(_provider_issue(exc)) from None
             if skipped_synthetic_days:
                 warnings.append(
                     "trading_days_weekday_fallback_skipped_no_bar:"
@@ -1036,6 +1145,13 @@ class SCIdxPipelineRuntime:
                     "remediation": "Refresh the trading-day calendar on VM1, then rerun the pipeline.",
                 }
 
+        if plan:
+            provider_latest = None  # No latest-bar request on the verified local calendar path.
+            expected_target_source = "oracle_calendar"
+        if not plan and candidate_end:
+            eligible = [day for day in trading_days if day <= candidate_end]
+            if eligible:
+                plan.update(local_work.assess(eligible, _env_int("SC_IDX_IMPUTED_REPLACEMENT_DAYS", 30)))
         max_canon_date = engine_db.fetch_max_canon_trade_date()
         max_level_date = db_index_calc.fetch_max_level_date()
         max_contribution_date = db_index_calc.fetch_max_contribution_date()
@@ -1045,9 +1161,9 @@ class SCIdxPipelineRuntime:
         max_portfolio_position_date = db_portfolio_analytics.fetch_portfolio_position_max_date()
         max_portfolio_opt_inputs_date = db_portfolio_analytics.fetch_portfolio_opt_inputs_max_date()
         max_portfolio_complete_date = db_portfolio_analytics.fetch_portfolio_completion_max_date()
-        next_missing_canon = run_daily.select_next_missing_trading_day(trading_days, max_canon_trade_date=max_canon_date)
-        next_missing_calc = _select_next_missing_trading_day(trading_days, max_calc_complete_date)
-        next_missing_portfolio = _select_next_missing_trading_day(trading_days, max_portfolio_complete_date)
+        next_missing_canon = plan.get("price_gap") or run_daily.select_next_missing_trading_day(trading_days, max_canon_trade_date=max_canon_date)
+        next_missing_calc = plan.get("calc_gap") or _select_next_missing_trading_day(trading_days, max_calc_complete_date)
+        next_missing_portfolio = plan.get("portfolio_gap") or _select_next_missing_trading_day(trading_days, max_portfolio_complete_date)
         required_provider_calls = 0
         if candidate_end is not None and next_missing_canon is not None and next_missing_canon <= candidate_end:
             required_provider_calls = _estimate_ingest_provider_calls(
@@ -1057,7 +1173,7 @@ class SCIdxPipelineRuntime:
             )
             if required_provider_calls > max_provider_calls:
                 return _provider_budget_block_result(
-                    reason="quota_exhausted",
+                    reason="run_budget_insufficient",
                     daily_used=usage_current,
                     daily_limit=usage_limit,
                     daily_remaining=provider_usage_remaining,
@@ -1192,13 +1308,13 @@ class SCIdxPipelineRuntime:
                             "provider_ready_tried_dates": tried_ready_dates,
                             "trading_days": trading_days,
                             "synthetic_trading_days": [day.isoformat() for day in synthetic_days],
-                            "provider_resolution_error": str(exc),
+                            "provider_resolution_error": _provider_issue(exc),
                         },
                     )
                 return {
                     "status": "FAILED",
                     "detail": "provider_probe_failed",
-                    "error": str(exc),
+                    "error": _provider_issue(exc),
                     "error_token": "provider_probe_failed",
                     "retryable": True,
                     "warnings": warnings,
@@ -1388,7 +1504,7 @@ class SCIdxPipelineRuntime:
             return {
                 "status": "FAILED",
                 "detail": "provider_probe_failed",
-                "error": str(exc),
+                "error": _provider_issue(exc),
                 "error_token": "provider_probe_failed",
                 "retryable": True,
                 "remediation": "Retry after the provider stabilizes or run `python3 tools/index_engine/debug_provider_availability.py --debug`.",
@@ -1457,12 +1573,16 @@ class SCIdxPipelineRuntime:
         )
 
         try:
-            exit_code, summary = ingest_module._run_backfill(args)
+            if context.get("price_gap") and _coerce_date(context.get("max_canon_before")) and start_date <= _coerce_date(context["max_canon_before"]):
+                args.backfill, args.backfill_missing = False, True
+                exit_code, summary = ingest_module._run_backfill_missing(args)
+            else:
+                exit_code, summary = ingest_module._run_backfill(args)
         except Exception as exc:
             return {
                 "status": "FAILED",
                 "detail": "ingest_exception",
-                "error": str(exc),
+                "error": _provider_issue(exc),
                 "error_token": "ingest_exception",
                 "retryable": True,
                 "remediation": "Retry the pipeline once; if it repeats, inspect provider and Oracle logs.",
@@ -1515,7 +1635,7 @@ class SCIdxPipelineRuntime:
                 "counts": summary,
             }
 
-        if max_ok_trade_date is not None and max_ok_trade_date < end_date and not partial_budget_stop:
+        if max_ok_trade_date is not None and max_ok_trade_date < end_date and not partial_budget_stop and not args.backfill_missing:
             return {
                 "status": "FAILED",
                 "detail": "ingest_incomplete",
@@ -1575,7 +1695,7 @@ class SCIdxPipelineRuntime:
             _coerce_date(context.get("max_calc_complete_before"))
             or db_index_calc.fetch_calc_completion_max_date()
         )
-        target_day = _select_next_missing_trading_day(trading_days, max_calc_complete_date)
+        target_day = _coerce_date(context.get("calc_gap")) or _select_next_missing_trading_day(trading_days, max_calc_complete_date)
         if target_day is None:
             return {"status": "SKIP", "detail": "no_missing_trading_day"}
 
@@ -1671,6 +1791,9 @@ class SCIdxPipelineRuntime:
         context = state.get("context") or {}
         target_day = _coerce_date(context.get("calc_target_day"))
         end_day = _coerce_date(context.get("calc_end_date"))
+        maintenance_only = target_day is None and context.get("replacement_pending")
+        if maintenance_only:
+            end_day = target_day = _coerce_date(context.get("expected_target_date"))
         if target_day is None or end_day is None or end_day < target_day:
             return {"status": "SKIP", "detail": "no_impute_window"}
 
@@ -1705,12 +1828,20 @@ class SCIdxPipelineRuntime:
                         provider_minute_limit=context.get("provider_minute_limit"),
                         provider_calls_per_minute=context.get("provider_calls_per_minute"),
                     )
-                    ingest_module._run_backfill_missing(args)
+                    replacement_code, replacement_summary = ingest_module._run_backfill_missing(args)
+                    replacement_calls = int(replacement_summary.get("provider_calls_used") or 0)
+                    if replacement_code:
+                        return {"status": "DEGRADED", "detail": "replacement_deferred",
+                                "warnings": ["imputed_replacement_pending"],
+                                "counts": {"provider_calls_used": replacement_calls}}
                     context["provider_calls_remaining"] = max(
                         0,
                         int(context.get("provider_calls_remaining") or 0) - replacement_calls,
                     )
 
+        if maintenance_only:
+            return {"status": "OK" if replacement_calls else "SKIP", "detail": "replacement_work",
+                    "counts": {"replacement_calls_used": replacement_calls, "provider_calls_used": replacement_calls}}
         trading_days = _context_trading_days(context, default_end=end_day)
         window_days = [day for day in trading_days if target_day <= day <= end_day]
         if not window_days and target_day == end_day:
@@ -1736,6 +1867,7 @@ class SCIdxPipelineRuntime:
                     **summary,
                     "missing_real_count": 0,
                     "replacement_calls_used": replacement_calls,
+                    "provider_calls_used": replacement_calls,
                     "replacement_tickers": replacement_tickers,
                 },
                 "context": {"imputation_summary": summary},
@@ -1812,6 +1944,7 @@ class SCIdxPipelineRuntime:
             "counts": {
                 **summary,
                 "replacement_calls_used": replacement_calls,
+                    "provider_calls_used": replacement_calls,
                 "replacement_tickers": replacement_tickers,
             },
             "context": {"imputation_summary": summary},
@@ -1852,7 +1985,7 @@ class SCIdxPipelineRuntime:
                     "--strict",
                     "--debug",
                     "--no-preflight-self-heal",
-                ], propagate_validation=True,
+                ], propagate_validation=True, **({"fill_missing": True} if context.get("calc_gap") else {}),
             )
         except calc_module.IndexValidationError as exc:
             return calc_module.price_validation_report(exc)
@@ -1917,9 +2050,33 @@ class SCIdxPipelineRuntime:
         }
 
     def portfolio_analytics(self, state: PipelineGraphState) -> dict[str, Any]:
+        result = self._refresh_portfolio(state)
+        context = state.get("context") or {}
+        if result["status"] not in {"OK", "SKIP"} or not context.get("expected_target_date") or "calc_gap" not in context:
+            return result
+        days = _context_trading_days(context)
+        end = _coerce_date(context.get("recovery_end") or context["expected_target_date"])
+        audit = local_work.assess([day for day in days if day <= end], _env_int("SC_IDX_IMPUTED_REPLACEMENT_DAYS", 30))
+        outstanding = {key: audit[key] for key in ("calc_gap", "portfolio_gap", "price_gap")}
+        if context.get("deferred_provider_block"):
+            return {"status": "BLOCKED", "detail": "local_recovery_completed",
+                    "context": {key: outstanding[key] for key in ("calc_gap", "portfolio_gap")
+                                if context.get(key)}, **context["deferred_provider_block"]}
+        result.setdefault("context", {}).update(outstanding, replacement_pending_after=audit["replacement_pending"])
+        if any(outstanding.values()):
+            return {"status": "FAILED", "detail": "incomplete_session_coverage",
+                    "error_token": "incomplete_session_coverage", "context": outstanding,
+                    "remediation": "Inspect the outstanding session and constituent keys before retrying."}
+        if audit["replacement_pending"]:
+            result.update(status="DEGRADED", warnings=["imputed_replacement_pending"])
+        return result
+
+    def _refresh_portfolio(self, state):
         build_module = self._load_portfolio_analytics_module()
         context = state.get("context") or {}
         max_level_date = _coerce_date(context.get("levels_max_after")) or db_index_calc.fetch_max_level_date()
+        if context.get("recovery_end") and max_level_date:
+            max_level_date = min(max_level_date, _coerce_date(context["recovery_end"]))
         trading_days = _context_trading_days(context, default_end=max_level_date)
         if max_level_date is None:
             return {"status": "SKIP", "detail": "no_levels_available"}
@@ -1934,7 +2091,8 @@ class SCIdxPipelineRuntime:
         portfolio_opt_inputs_required_date = db_portfolio_analytics.fetch_latest_required_portfolio_opt_inputs_date(
             max_level_date
         )
-        if portfolio_complete_before is not None and portfolio_complete_before >= max_level_date:
+        portfolio_gap = _coerce_date(context.get("portfolio_gap"))
+        if not portfolio_gap and portfolio_complete_before is not None and portfolio_complete_before >= max_level_date:
             return {
                 "status": "SKIP",
                 "detail": f"portfolio_up_to_date={portfolio_complete_before.isoformat()}",
@@ -1946,6 +2104,8 @@ class SCIdxPipelineRuntime:
             }
 
         start_day = _select_next_missing_trading_day(trading_days, portfolio_complete_before) if trading_days else None
+        if portfolio_gap:
+            start_day = min(start_day or portfolio_gap, portfolio_gap)
         if start_day is None:
             start_day = max(BASE_DATE, max_level_date)
         if portfolio_opt_inputs_required_date is not None and (
@@ -2291,6 +2451,7 @@ def _apply_stage_outcome(
                 state,
                 terminal_status="success_with_degradation",
                 status_reason=result.get("error_token") or stage_name,
+                remediation=result.get("remediation"),
             )
     elif result["status"] == "SKIP" and detail_json.get("terminal_status"):
         _mark_terminal(

@@ -695,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     return calculate(argv, propagate_validation=False)
 
 
-def calculate(argv: list[str] | None, *, propagate_validation: bool) -> int:
+def calculate(argv: list[str] | None, *, propagate_validation: bool, fill_missing: bool = False) -> int:
     parser = argparse.ArgumentParser(description="TECH100 index calc v1")
     parser.add_argument("--start", help="Start date YYYY-MM-DD")
     parser.add_argument("--end", help="End date YYYY-MM-DD (default: max trading day)")
@@ -734,6 +734,8 @@ def calculate(argv: list[str] | None, *, propagate_validation: bool) -> int:
     parser.add_argument("--max-tickers", type=int, default=10)
     parser.add_argument("--max-samples", type=int, default=25)
     args = parser.parse_args(argv)
+    if fill_missing and (args.rebuild or not args.strict or args.preflight_self_heal):
+        parser.error("gap filling requires strict database-only incremental calculation")
     if args.allow_reviewed_non_split_moves and not (args.rebuild and args.strict):
         parser.error("--allow-reviewed-non-split-moves requires --rebuild and --strict")
 
@@ -801,7 +803,7 @@ def calculate(argv: list[str] | None, *, propagate_validation: bool) -> int:
         trading_days=trading_days,
         start_date=start_date,
         end_date=end_date,
-        max_complete_date=max_complete_date,
+        max_complete_date=None if fill_missing else max_complete_date,
         rebuild=args.rebuild,
     )
     if window_status == "up_to_date":
@@ -1295,17 +1297,25 @@ def calculate(argv: list[str] | None, *, propagate_validation: bool) -> int:
                 ),
             )
             return 2
+    if fill_missing:
+        # Missing output keys can coexist with published levels. Check their
+        # stored precision before inserting any rows into the existing series.
+        published = db.fetch_existing_levels(start_date, end_date)
+        if any(day not in levels or abs(levels[day] - value) > 0.000001 for day, value in published.items()):
+            finish_run(run_id, status="ERROR", error="published_level_mismatch")
+            return 2
+    write_options = {"insert_only": True} if fill_missing else {}
     if args.rebuild:
         db.delete_index_range(start_date, end_date)
         db.delete_holdings_divisor(trading_days)
     for rebalance_date, rows in pending_holdings_rows.items():
-        db.upsert_holdings(rebalance_date, rows)
+        db.upsert_holdings(rebalance_date, rows, **write_options)
     for rebalance_date, divisor in pending_divisor_rows.items():
-        db.upsert_divisor(rebalance_date, divisor, reason="rebalance")
-    db.upsert_constituent_daily(constituent_rows_all)
-    db.upsert_levels(levels_rows)
-    db.upsert_contribution_daily(contrib_rows)
-    db.upsert_stats_daily(stats_rows)
+        db.upsert_divisor(rebalance_date, divisor, reason="rebalance", **write_options)
+    db.upsert_constituent_daily(constituent_rows_all, **write_options)
+    db.upsert_levels(levels_rows, **write_options)
+    db.upsert_contribution_daily(contrib_rows, **write_options)
+    db.upsert_stats_daily(stats_rows, **write_options)
 
     finish_run(run_id, status="OK", error=None)
 

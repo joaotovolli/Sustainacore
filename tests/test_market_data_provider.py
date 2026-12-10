@@ -34,7 +34,7 @@ def test_parse_rows_adjust_all_sets_adj_close_equal_close():
     ]
 
 
-def test_fetch_eod_prices_retries_on_rate_limit(monkeypatch):
+def test_fetch_eod_prices_retries_on_temporary_outage(monkeypatch):
     success_payload = {
         "meta": {"symbol": "XYZ", "currency": "USD"},
         "values": [
@@ -47,7 +47,7 @@ def test_fetch_eod_prices_retries_on_rate_limit(monkeypatch):
     def fake_urlopen(request, timeout=30):
         calls["count"] += 1
         if calls["count"] == 1:
-            raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests", None, io.BytesIO(b"{}"))
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", None, io.BytesIO(b"{}"))
 
         class Dummy:
             def __enter__(self):
@@ -65,7 +65,7 @@ def test_fetch_eod_prices_retries_on_rate_limit(monkeypatch):
     monkeypatch.setenv("MARKET_DATA_API_BASE_URL", "https://example.test")
     monkeypatch.setattr(tw, "_urlopen", fake_urlopen)
     monkeypatch.setattr(tw, "_acquire_token_blocking", lambda: None)
-    monkeypatch.setattr(tw, "_sleep_until_window_reset", lambda: None)
+    monkeypatch.setattr(tw, "_sleep_backoff", lambda attempt: None)
 
     @contextmanager
     def _no_lock():
@@ -119,6 +119,8 @@ def test_fetch_api_usage_and_latest_bar_use_throttle(monkeypatch):
                 "timestamp": "now",
                 "current_usage": 1,
                 "plan_limit": 8,
+                "daily_current_usage": 1,
+                "daily_plan_limit": 800,
                 "plan_category": "basic",
             }
         return {"values": [{"datetime": "2025-12-12 00:00:00", "close": "1"}]}
@@ -164,3 +166,41 @@ def test_redact_url_removes_api_key():
 
     assert "secret-token" not in redacted
     assert "apikey=REDACTED" in redacted
+
+
+def test_usage_timeout_is_bounded_and_sanitized(monkeypatch):
+    import pytest
+
+    attempts = []
+
+    def offline(req, timeout):
+        attempts.append(timeout)
+        raise TimeoutError("timed out: secret")
+
+    monkeypatch.setenv("MARKET_DATA_API_BASE_URL", "https://example.test")
+    monkeypatch.setattr(tw, "_urlopen", offline)
+    monkeypatch.setattr(tw, "_acquire_token_blocking", lambda: None)
+    monkeypatch.setattr(tw, "_sleep_backoff", lambda attempt: None)
+    with pytest.raises(tw.MarketDataProviderError, match="^market_data_url_error:timeout$"):
+        tw.fetch_api_usage(api_key="secret")
+    assert attempts == [5, 5]
+
+
+def test_usage_rate_limit_stops_without_retry(monkeypatch):
+    import pytest
+    from unittest.mock import Mock
+
+    opener = Mock(side_effect=urllib.error.HTTPError("https://example.test/?apikey=secret", 429, "secret", {}, io.BytesIO(b"secret")))
+    monkeypatch.setenv("MARKET_DATA_API_BASE_URL", "https://example.test")
+    monkeypatch.setattr(tw, "_acquire_token_blocking", lambda: None)
+    monkeypatch.setattr(tw, "_urlopen", opener)
+    with pytest.raises(tw.MarketDataProviderError, match="^market_data_http_error:429$"):
+        tw.fetch_api_usage(api_key="secret")
+    assert opener.call_count == 1
+
+
+def test_usage_rejects_fractional_credit_counter(monkeypatch):
+    import pytest
+    monkeypatch.setattr(tw, "_request_json", lambda *args: {"daily_current_usage": 1.5, "daily_plan_limit": 800})
+    with pytest.raises(tw.MarketDataProviderError, match="invalid_usage"):
+        tw.fetch_api_usage(api_key="secret")

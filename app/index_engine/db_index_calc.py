@@ -493,16 +493,19 @@ def fetch_trading_days_before(start: _dt.date, limit: int) -> list[_dt.date]:
         return list(reversed(rows))
 
 
-def upsert_holdings(rebalance_date: _dt.date, rows: list[dict]) -> None:
+def upsert_holdings(rebalance_date: _dt.date, rows: list[dict], *, insert_only: bool = False) -> None:
     if not rows:
         return
+    update = "" if insert_only else (
+        "WHEN MATCHED THEN UPDATE SET "
+        "  target_weight = :target_weight, "
+        "  shares = :shares "
+    )
     sql = (
         "MERGE INTO SC_IDX_HOLDINGS dst "
         "USING (SELECT :index_code AS index_code, :rebalance_date AS rebalance_date, :ticker AS ticker FROM dual) src "
         "ON (dst.index_code = src.index_code AND dst.rebalance_date = src.rebalance_date AND dst.ticker = src.ticker) "
-        "WHEN MATCHED THEN UPDATE SET "
-        "  target_weight = :target_weight, "
-        "  shares = :shares "
+        f"{update}"
         "WHEN NOT MATCHED THEN INSERT "
         "  (index_code, rebalance_date, ticker, target_weight, shares) "
         "VALUES (:index_code, :rebalance_date, :ticker, :target_weight, :shares)"
@@ -524,14 +527,17 @@ def upsert_holdings(rebalance_date: _dt.date, rows: list[dict]) -> None:
         conn.commit()
 
 
-def upsert_divisor(effective_date: _dt.date, divisor: float, reason: str | None = None) -> None:
+def upsert_divisor(effective_date: _dt.date, divisor: float, reason: str | None = None, *, insert_only: bool = False) -> None:
+    update = "" if insert_only else (
+        "WHEN MATCHED THEN UPDATE SET "
+        "  divisor = :divisor, "
+        "  reason = :reason "
+    )
     sql = (
         "MERGE INTO SC_IDX_DIVISOR dst "
         "USING (SELECT :index_code AS index_code, :effective_date AS effective_date FROM dual) src "
         "ON (dst.index_code = src.index_code AND dst.effective_date = src.effective_date) "
-        "WHEN MATCHED THEN UPDATE SET "
-        "  divisor = :divisor, "
-        "  reason = :reason "
+        f"{update}"
         "WHEN NOT MATCHED THEN INSERT "
         "  (index_code, effective_date, divisor, reason) "
         "VALUES (:index_code, :effective_date, :divisor, :reason)"
@@ -551,16 +557,19 @@ def upsert_divisor(effective_date: _dt.date, divisor: float, reason: str | None 
         conn.commit()
 
 
-def upsert_levels(rows: list[dict]) -> None:
+def upsert_levels(rows: list[dict], *, insert_only: bool = False) -> None:
     if not rows:
         return
+    update = "" if insert_only else (
+        "WHEN MATCHED THEN UPDATE SET "
+        "  level_tr = :level_tr, "
+        "  computed_at = SYSTIMESTAMP "
+    )
     sql = (
         "MERGE INTO SC_IDX_LEVELS dst "
         "USING (SELECT :index_code AS index_code, :trade_date AS trade_date FROM dual) src "
         "ON (dst.index_code = src.index_code AND dst.trade_date = src.trade_date) "
-        "WHEN MATCHED THEN UPDATE SET "
-        "  level_tr = :level_tr, "
-        "  computed_at = SYSTIMESTAMP "
+        f"{update}"
         "WHEN NOT MATCHED THEN INSERT "
         "  (index_code, trade_date, level_tr) "
         "VALUES (:index_code, :trade_date, :level_tr)"
@@ -580,13 +589,10 @@ def upsert_levels(rows: list[dict]) -> None:
         conn.commit()
 
 
-def upsert_constituent_daily(rows: list[dict]) -> None:
+def upsert_constituent_daily(rows: list[dict], *, insert_only: bool = False) -> None:
     if not rows:
         return
-    sql = (
-        "MERGE INTO SC_IDX_CONSTITUENT_DAILY dst "
-        "USING (SELECT :trade_date AS trade_date, :ticker AS ticker FROM dual) src "
-        "ON (dst.trade_date = src.trade_date AND dst.ticker = src.ticker) "
+    update = "" if insert_only else (
         "WHEN MATCHED THEN UPDATE SET "
         "  rebalance_date = :rebalance_date, "
         "  shares = :shares, "
@@ -595,6 +601,12 @@ def upsert_constituent_daily(rows: list[dict]) -> None:
         "  weight = :weight, "
         "  price_quality = :price_quality, "
         "  computed_at = SYSTIMESTAMP "
+    )
+    sql = (
+        "MERGE INTO SC_IDX_CONSTITUENT_DAILY dst "
+        "USING (SELECT :trade_date AS trade_date, :ticker AS ticker FROM dual) src "
+        "ON (dst.trade_date = src.trade_date AND dst.ticker = src.ticker) "
+        f"{update}"
         "WHEN NOT MATCHED THEN INSERT "
         "  (trade_date, ticker, rebalance_date, shares, price_used, market_value, weight, price_quality) "
         "VALUES (:trade_date, :ticker, :rebalance_date, :shares, :price_used, :market_value, :weight, :price_quality)"
@@ -619,18 +631,21 @@ def upsert_constituent_daily(rows: list[dict]) -> None:
         conn.commit()
 
 
-def upsert_contribution_daily(rows: list[dict]) -> None:
+def upsert_contribution_daily(rows: list[dict], *, insert_only: bool = False) -> None:
     if not rows:
         return
-    sql = (
-        "MERGE INTO SC_IDX_CONTRIBUTION_DAILY dst "
-        "USING (SELECT :trade_date AS trade_date, :ticker AS ticker FROM dual) src "
-        "ON (dst.trade_date = src.trade_date AND dst.ticker = src.ticker) "
+    update = "" if insert_only else (
         "WHEN MATCHED THEN UPDATE SET "
         "  weight_prev = :weight_prev, "
         "  ret_1d = :ret_1d, "
         "  contribution = :contribution, "
         "  computed_at = SYSTIMESTAMP "
+    )
+    sql = (
+        "MERGE INTO SC_IDX_CONTRIBUTION_DAILY dst "
+        "USING (SELECT :trade_date AS trade_date, :ticker AS ticker FROM dual) src "
+        "ON (dst.trade_date = src.trade_date AND dst.ticker = src.ticker) "
+        f"{update}"
         "WHEN NOT MATCHED THEN INSERT "
         "  (trade_date, ticker, weight_prev, ret_1d, contribution) "
         "VALUES (:trade_date, :ticker, :weight_prev, :ret_1d, :contribution)"
@@ -652,13 +667,10 @@ def upsert_contribution_daily(rows: list[dict]) -> None:
         conn.commit()
 
 
-def upsert_stats_daily(rows: list[dict]) -> None:
+def upsert_stats_daily(rows: list[dict], *, insert_only: bool = False) -> None:
     if not rows:
         return
-    sql = (
-        "MERGE INTO SC_IDX_STATS_DAILY dst "
-        "USING (SELECT :trade_date AS trade_date FROM dual) src "
-        "ON (dst.trade_date = src.trade_date) "
+    update = "" if insert_only else (
         "WHEN MATCHED THEN UPDATE SET "
         "  level_tr = :level_tr, "
         "  ret_1d = :ret_1d, "
@@ -671,6 +683,12 @@ def upsert_stats_daily(rows: list[dict]) -> None:
         "  top5_weight = :top5_weight, "
         "  herfindahl = :herfindahl, "
         "  computed_at = SYSTIMESTAMP "
+    )
+    sql = (
+        "MERGE INTO SC_IDX_STATS_DAILY dst "
+        "USING (SELECT :trade_date AS trade_date FROM dual) src "
+        "ON (dst.trade_date = src.trade_date) "
+        f"{update}"
         "WHEN NOT MATCHED THEN INSERT "
         "  (trade_date, level_tr, ret_1d, ret_5d, ret_20d, vol_20d, max_drawdown_252d, "
         "   n_constituents, n_imputed, top5_weight, herfindahl) "
