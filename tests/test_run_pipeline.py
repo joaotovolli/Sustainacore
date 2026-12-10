@@ -1893,6 +1893,8 @@ def test_database_work_does_not_load_provider(monkeypatch, tmp_path, local_plan,
 @pytest.mark.parametrize(("usage", "issue", "action"), [
     (TimeoutError("read operation timed out"), "provider_timeout", "connectivity"),
     (RuntimeError("market_data_http_error:401?apikey=secret"), "provider_authentication", "credentials"),
+    (RuntimeError("MARKET_DATA_API_BASE_URL is not configured"), "provider_configuration", "configuration"),
+    (RuntimeError("market_data_http_error:503"), "provider_service_unavailable", "service"),
     (RuntimeError("market_data_url_error:network"), "provider_network_failure", "connectivity"),
     (["invalid"], "provider_invalid_response", "format"),
     ({"daily_used": -1, "daily_limit": 800}, "provider_invalid_response", "format"),
@@ -1939,3 +1941,47 @@ def test_budget_block_preserves_independent_earlier_calc(monkeypatch, tmp_path, 
     assert result["context"]["deferred_provider_block"]["error_token"] == "quota_exhausted"
     assert result["context"]["expected_target_date"] == target
     assert result["context"]["ingest_required"] is False
+
+
+def test_database_only_partial_output_recovery(monkeypatch, tmp_path, local_plan):
+    from unittest.mock import Mock
+
+    day = local_plan["expected_target_date"]
+    local_plan.update(calc_gap=day, portfolio_gap=day)
+    runtime = SCIdxPipelineRuntime(report_dir=tmp_path, state_store=_FakeStore())
+    monkeypatch.setattr(runtime, "_load_run_daily_module", lambda: pytest.fail("provider accessed"))
+    for module, names in [
+        (orchestration.engine_db, ["fetch_max_canon_trade_date"]),
+        (orchestration.db_index_calc, ["fetch_calc_completion_max_date", "fetch_max_level_date",
+                                       "fetch_max_contribution_date"]),
+        (orchestration, ["_fetch_current_max_stats_date"]),
+        (orchestration.db_portfolio_analytics, ["fetch_portfolio_analytics_max_date",
+         "fetch_portfolio_position_max_date", "fetch_portfolio_opt_inputs_max_date",
+         "fetch_portfolio_completion_max_date", "fetch_latest_required_portfolio_opt_inputs_date"]),
+    ]:
+        for name in names:
+            monkeypatch.setattr(module, name, lambda *args: day)
+    monkeypatch.setattr(orchestration.engine_db, "fetch_missing_real_for_trade_date", lambda day: [])
+    monkeypatch.setattr(orchestration, "_query_calc_counts", lambda *args: {})
+    monkeypatch.setattr(orchestration, "_query_portfolio_counts", lambda *args: {})
+    monkeypatch.setattr(runtime, "_load_completeness_module", lambda: SimpleNamespace(run_check=lambda **kwargs: {"status": "PASS"}))
+    calculate = Mock(return_value=0)
+    monkeypatch.setattr(runtime, "_load_calc_module", lambda: SimpleNamespace(calculate=calculate))
+
+    def refresh(args):
+        assert args[args.index("--start") + 1] == day.isoformat()
+        local_plan.update(calc_gap=None, portfolio_gap=None)
+        return 0
+
+    monkeypatch.setattr(runtime, "_load_portfolio_analytics_module", lambda: SimpleNamespace(main=refresh))
+    state = _state(smoke=False)
+    for stage in ("determine_target_dates", "readiness_probe", "ingest_prices", "completeness_check",
+                  "imputation_or_replacement", "calc_index", "portfolio_analytics"):
+        outcome = getattr(runtime, stage)(state)
+        assert outcome["status"] in {"OK", "SKIP"}
+        state["context"].update(outcome.get("context", {}))
+    assert calculate.call_args.kwargs == {"propagate_validation": True, "fill_missing": True}
+    assert "--no-preflight-self-heal" in calculate.call_args.args[0]
+    assert state["context"]["calc_gap"] is None
+    assert state["context"]["portfolio_gap"] is None
+    assert runtime.determine_target_dates(state)["terminal_status"] == "clean_skip"

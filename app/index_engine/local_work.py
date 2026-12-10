@@ -10,11 +10,16 @@ from index_engine.portfolio_analytics_v1 import DEFAULT_MODEL_SPECS
 BASE_DATE = dt.date(2025, 1, 2)
 
 
-def calendar_window(today: dt.date) -> list[dt.date]:
+def calendar_guard(today: dt.date) -> dt.date:
     # The production EOD contract admits a session starting the next UTC day.
     guard = today - dt.timedelta(days=1)
     while guard.weekday() >= 5:
         guard -= dt.timedelta(days=1)
+    return guard
+
+
+def calendar_window(today: dt.date) -> list[dt.date]:
+    guard = calendar_guard(today)
     latest = db.fetch_latest_trading_day()
     if latest is None or latest < guard:
         return []  # A trailing weekday gap could be a holiday or a stale feed.

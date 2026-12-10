@@ -425,6 +425,9 @@ def build_pipeline_run_summary(
     alignment = _alignment_summary(freshness)
     if freshness.get("coverage_signals"):
         alignment.update(verdict="out_of_sync", reason=freshness["coverage_signals"][0])
+    provider_ready = context.get("provider_ready")
+    if provider_ready is None and "provider_usage_checked" not in context:
+        provider_ready = bool(context.get("ready_end_date"))
     ended_at = context.get("ended_at")
     duration_sec = _duration_seconds(started_at, ended_at)
     stage_outcomes = _stage_outcomes(stage_results)
@@ -479,6 +482,7 @@ def build_pipeline_run_summary(
             "usage_checked": context.get("provider_usage_checked"),
             "usage_failure": context.get("provider_usage_error"),
             "replacement_pending_at_start": context.get("replacement_pending"),
+            "replacement_pending_after": context.get("replacement_pending_after"),
             "provider_usage_current": context.get("provider_usage_current"),
             "provider_usage_limit": context.get("provider_usage_limit"),
             "provider_usage_remaining": context.get("provider_usage_remaining"),
@@ -496,11 +500,7 @@ def build_pipeline_run_summary(
             "max_provider_calls": context.get("max_provider_calls"),
         },
         "operational_state": {
-            "provider_ready": (
-                bool(context.get("provider_ready"))
-                if context.get("provider_ready") is not None
-                else None if context.get("provider_usage_checked") is False else bool(context.get("ready_end_date"))
-            ),
+            "provider_ready": provider_ready,
             "ingest_ran": stage_statuses.get("ingest_prices") not in {None, "SKIP"},
             "completeness_status": stage_statuses.get("completeness_check"),
             "imputation_used": bool(counts.get("total_imputed") or counts.get("canon_imputed")),

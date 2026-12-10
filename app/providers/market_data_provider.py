@@ -189,6 +189,9 @@ def _payload_error(payload: dict) -> str:
     code = str(payload.get("code"))
     if code in {"400", "401", "403", "404", "429", "500", "502", "503", "504"}:
         return f"market_data_http_error:{code}"
+    message = str(payload.get("message") or "").lower()
+    if any(word in message for word in ("api key", "apikey", "unauthorized", "authentication")):
+        return "market_data_authentication_error"
     return "market_data_response_error"
 
 

@@ -474,7 +474,9 @@ def _provider_rate_limit_error(exc: Exception) -> bool:
 def _provider_issue(exc: Exception) -> str:
     """Only stable categories cross the provider/report boundary."""
     text = str(exc).lower()
-    if any(word in text for word in ("401", "403", "not configured", "api key", "apikey", "unauthorized")):
+    if "not configured" in text or "unknown url type" in text:
+        return "provider_configuration"
+    if any(word in text for word in ("401", "403", "api key", "apikey", "unauthorized", "authentication")):
         return "provider_authentication"
     if _provider_rate_limit_error(exc):
         return "provider_rate_limited"
@@ -566,6 +568,7 @@ def _provider_budget_block_result(
         "provider_network_failure": "Check network connectivity to the usage endpoint and retry.",
         "provider_service_unavailable": "Retry after the provider usage service recovers.",
         "provider_authentication": "Verify the configured provider credentials and usage endpoint permissions.",
+        "provider_configuration": "Verify the required endpoint and credential configuration.",
         "provider_invalid_response": "Inspect the usage response format and required daily credit fields.",
     }.get(issue, "Verify connectivity and availability of the provider usage endpoint, then retry.")
     return {
@@ -850,8 +853,12 @@ class SCIdxPipelineRuntime:
                    "provider_usage_checked": True}
         if days:
             context["expected_target_date"] = days[-1]
-        if blocked and not days:
+        if not days and (blocked or (plan and context["calendar_max_date"] < local_work.calendar_guard(today))):
             context["calendar_unverified"] = True
+            if result["status"] == "OK":
+                result["status"] = "DEGRADED"
+            if result["status"] == "DEGRADED":
+                result.setdefault("warnings", []).append("calendar_requires_verification")
         end = context.get("recovery_end") or context.get("ready_end_date")
         if end and "trading_days" in context:
             context["trading_days"] = [day for day in context["trading_days"] if day <= end]
@@ -1001,7 +1008,7 @@ class SCIdxPipelineRuntime:
         if plan:
             trading_days = plan["trading_days"]
             candidate_end = plan["expected_target_date"]
-            provider_latest = candidate_end
+            provider_latest = None
             updated = True
         else:
             refresh_attempts = max(1, _env_int(run_daily.TRADING_DAYS_RETRY_ENV, 3))
@@ -1052,14 +1059,19 @@ class SCIdxPipelineRuntime:
             }
 
         calendar_max = trading_days[-1]
-        expected_target_date, expected_target_source, fallback_trading_days, synthetic_days = (
-            run_daily.derive_expected_target_date(
-                provider_latest=provider_latest,
-                today_utc=today_utc,
-                trading_days=trading_days,
-                allow_weekday_fallback=not updated,
+        if plan:
+            expected_target_date = candidate_end
+            expected_target_source = "oracle_calendar"
+            synthetic_days = []
+        else:
+            expected_target_date, expected_target_source, fallback_trading_days, synthetic_days = (
+                run_daily.derive_expected_target_date(
+                    provider_latest=provider_latest,
+                    today_utc=today_utc,
+                    trading_days=trading_days,
+                    allow_weekday_fallback=not updated,
+                )
             )
-        )
         if synthetic_days:
             fallback_probe_symbol = os.getenv(run_daily.PROBE_SYMBOL_ENV, "SPY")
             fallback_probe_symbols = _readiness_probe_symbols(fallback_probe_symbol)[:1]
@@ -1145,9 +1157,6 @@ class SCIdxPipelineRuntime:
                     "remediation": "Refresh the trading-day calendar on VM1, then rerun the pipeline.",
                 }
 
-        if plan:
-            provider_latest = None  # No latest-bar request on the verified local calendar path.
-            expected_target_source = "oracle_calendar"
         if not plan and candidate_end:
             eligible = [day for day in trading_days if day <= candidate_end]
             if eligible:
@@ -1944,7 +1953,7 @@ class SCIdxPipelineRuntime:
             "counts": {
                 **summary,
                 "replacement_calls_used": replacement_calls,
-                    "provider_calls_used": replacement_calls,
+                "provider_calls_used": replacement_calls,
                 "replacement_tickers": replacement_tickers,
             },
             "context": {"imputation_summary": summary},
