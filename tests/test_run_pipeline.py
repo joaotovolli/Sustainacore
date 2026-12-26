@@ -28,6 +28,9 @@ import tools.index_engine.run_pipeline as pipeline_cli
 from tools.index_engine import run_daily
 
 
+_real_calendar_window = orchestration.local_work.calendar_window
+
+
 @pytest.fixture(autouse=True)
 def _stub_provider_call_estimate(monkeypatch):
     monkeypatch.setattr(orchestration.local_work, "assess", lambda *args: {})
@@ -1840,7 +1843,7 @@ def test_calc_stage_propagates_review_failure(monkeypatch):
 
 @pytest.fixture
 def local_plan(monkeypatch):
-    day = dt.date(2026, 12, 9)
+    day = dt.date(2026, 12, 24)
     plan = dict.fromkeys(
         ("max_canon_before", "max_level_before", "max_stats_before", "max_portfolio_before",
          "max_portfolio_position_before", "calendar_max_date", "expected_target_date",
@@ -1858,6 +1861,13 @@ def test_current_production_graph_avoids_provider(monkeypatch, tmp_path, local_p
 
     runtime = SCIdxPipelineRuntime(report_dir=tmp_path, telemetry_dir=tmp_path / "telemetry",
                                   lock_path=tmp_path / "lock", state_store=_FakeStore())
+    incident = dt.datetime(2026, 12, 26, 9, 30, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(orchestration, "_utc_now", lambda: incident)
+    monkeypatch.setattr(orchestration.local_work, "calendar_window", _real_calendar_window)
+    monkeypatch.setattr(orchestration.engine_db, "fetch_latest_trading_day",
+                        lambda: local_plan["expected_target_date"])
+    monkeypatch.setattr(orchestration.engine_db, "fetch_trading_days",
+                        lambda start, end: [d for d in local_plan["trading_days"] if d <= end])
     get_usage = Mock(side_effect=usage) if isinstance(usage, Exception) else Mock(return_value=usage)
     monkeypatch.setattr(run_daily, "_load_provider_module", lambda: SimpleNamespace(fetch_api_usage=get_usage))
     monkeypatch.setattr(runtime, "preflight_oracle", lambda state: {"status": "OK"})
