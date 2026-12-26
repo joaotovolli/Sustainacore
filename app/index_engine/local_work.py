@@ -10,10 +10,24 @@ from index_engine.portfolio_analytics_v1 import DEFAULT_MODEL_SPECS
 BASE_DATE = dt.date(2025, 1, 2)
 
 
+# Full US equity closures only, including observed holidays. Early closes
+# remain sessions. Extend from https://www.nyse.com/trade/hours-calendars
+# as schedules are published. Unknown weekdays still require verification.
+_FULL_CLOSURES = frozenset(
+    dt.date.fromisoformat(f"{year}-{day}")
+    for year, dates in {
+        2026: "01-01 01-19 02-16 04-03 05-25 06-19 07-03 09-07 11-26 12-25",
+        2027: "01-01 01-18 02-15 03-26 05-31 06-18 07-05 09-06 11-25 12-24",
+        2028: "01-17 02-21 04-14 05-29 06-19 07-04 09-04 11-23 12-25",
+    }.items()
+    for day in dates.split()
+)
+
+
 def calendar_guard(today: dt.date) -> dt.date:
     # The production EOD contract admits a session starting the next UTC day.
     guard = today - dt.timedelta(days=1)
-    while guard.weekday() >= 5:
+    while guard.weekday() >= 5 or guard in _FULL_CLOSURES:
         guard -= dt.timedelta(days=1)
     return guard
 
@@ -23,7 +37,9 @@ def calendar_window(today: dt.date) -> list[dt.date]:
     latest = db.fetch_latest_trading_day()
     if latest is None or latest < guard:
         return []  # A trailing weekday gap could be a holiday or a stale feed.
-    return db.fetch_trading_days(BASE_DATE, guard)
+    days = db.fetch_trading_days(BASE_DATE, guard)
+    # A future calendar row cannot establish coverage of the cutoff.
+    return days if days and days[-1] == guard else []
 
 
 def _keys(cur, columns, source, start, end, condition="1=1"):
