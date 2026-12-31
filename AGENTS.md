@@ -152,7 +152,9 @@ Do not assume:
 - Improve mobile without harming desktop; never degrade desktop to “fix” mobile.
 
 ## VM1 Resource Constraints
-- VM1 is resource constrained (1 CPU core, ~1 GB RAM).
+- VM1 has 1 CPU, approximately 1 GB of physical RAM and an expected 2 GiB of persistent swap.
+- Prefer WSL or CI for resource-intensive workloads.
+- Before diagnosing recurring Oracle connection failures, check available memory, swap and I/O pressure using the [VM1 resource runbook](docs/runbooks/vm1_resource_management.md).
 
 ## VM2 Resource Constraints
 - VM2 is resource constrained (1 CPU core, ~1 GB RAM).
