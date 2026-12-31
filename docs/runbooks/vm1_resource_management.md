@@ -1,3 +1,4 @@
+<!-- cspell:ignore dpkg fallocate lslocks swapfile swapon -->
 # VM1 resource management
 
 VM1 has 1 CPU and approximately 1 GB of physical RAM. Run heavy builds and tests in WSL or CI.
